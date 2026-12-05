@@ -48,6 +48,7 @@ Copyright (c) 2026 Jørgen Lind
 #include <windowsx.h>
 
 #include <dwmapi.h>
+#include <timeapi.h>
 #include <ole2.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -57,6 +58,7 @@ namespace vui::detail
 {
 namespace
 {
+#pragma comment(lib, "winmm.lib")
 constexpr UINT wake_message = WM_APP + 1;
 // Posted by start_drag, so the drag's modal loop runs from the message pump, as a size loop does,
 // and never inside a behaviour (G70).
@@ -652,6 +654,7 @@ private:
   [[nodiscard]] RECT outer_rect(extent_t client) const;
   void report_size();
   void turn_until_drawn();
+  void turn_until_shown();
   void button(button_t which, bool pressed, LPARAM lparam);
   void run_drag();
 
@@ -1129,14 +1132,12 @@ public:
     {
       hide();
       describe(effect, moved_on);
-      SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
     }
     else
-    {
       show(effect, at);
-      SetCursor(LoadCursorW(nullptr, effect == DROPEFFECT_NONE ? MAKEINTRESOURCEW(32648) : MAKEINTRESOURCEW(32512)));
-    }
-    return S_OK;
+    // LOCAL: OLE's own cursors say what a drop would do: the arrow with a plus for a copy, with a
+    // bent arrow for a link, the barred circle where nothing takes it.
+    return DRAGDROP_S_USEDEFAULTCURSORS;
   }
 
 private:
@@ -1434,6 +1435,8 @@ DWORD win32_window_t::drop(drop_phase_t phase, IDataObject *data, DWORD keys, PO
   // code inside OLE's call.
   if (_display.thread->modal > 0)
     PostMessageW(_display.thread->helper, wake_message, 0, 0);
+  // LOCAL: what the drop is over is drawn before OLE is answered.
+  turn_until_shown();
   return answer;
 }
 
@@ -1490,7 +1493,10 @@ void win32_window_t::run_drag()
       drag_source_t source(data, handle, std::move(pixels), offset);
       destroyed_watch_t watch(*this);
       thread->enter_modal();
+      // LOCAL: the frames drawn inside the drag wait a few milliseconds each for their refresh.
+      timeBeginPeriod(1);
       done = SHDoDragDrop(handle, data, &source, DWORD(_drag_allowed), &effect);
+      timeEndPeriod(1);
       thread->leave_modal();
       gone = watch.gone;
     }
@@ -1649,6 +1655,39 @@ void win32_window_t::turn_until_drawn()
     thread->nested_turn();
     if (watch.gone || _window.frames != before || !_window.frame_ready_now())
       break;
+  }
+}
+
+// LOCAL: inside the modal loop of a drag this program started, a drop event is seen through here
+// and now: a turn hands it to the program, and if that asks for a frame, the refresh it is due at
+// is waited for -- a few milliseconds -- and the frame drawn, before OLE hears back.
+void win32_window_t::turn_until_shown()
+{
+  const auto thread = _display.thread;
+  if (thread->modal == 0)
+    return;
+  destroyed_watch_t watch(*this);
+  const auto before = _window.frames;
+  DWORD waited = 0;
+  for (int turn = 0; turn < 8; ++turn)
+  {
+    thread->nested_turn();
+    if (watch.gone || _window.frames != before)
+      break;
+    if (_window.frame_ready_now())
+      continue;
+    const std::int64_t next = detail::timeout_ns(vio::loop_next_timeout(thread->loop));
+    // Nothing due within a refresh or so: one more turn for what the first one woke, and that is all.
+    if (next < 0 || next > 20'000'000 || waited >= 20)
+    {
+      if (turn >= 1)
+        break;
+      continue;
+    }
+    const DWORD milliseconds = DWORD((next + 999'999) / 1'000'000);
+    if (milliseconds > 0)
+      Sleep(milliseconds);
+    waited += milliseconds;
   }
 }
 
